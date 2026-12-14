@@ -1,3 +1,5 @@
+import { bindAccount, careState, patientState } from './care.js'
+import { randomUUID } from 'node:crypto'
 import {
   db,
   all,
@@ -13,7 +15,14 @@ const str = z.string().trim().min(1).max(500)
 const id = z.string().uuid()
 const cents = z.number().int().min(1).max(1000000000)
 const rate = z.number().int().min(0).max(10000)
-const roles = z.enum(['admin', 'service', 'guide', 'finance', 'partner'])
+const roles = z.enum([
+  'admin',
+  'service',
+  'guide',
+  'finance',
+  'partner',
+  'patient',
+])
 export const tasks = ['签证', '机票酒店', '医院预约', '地陪']
 const lead = {
   name: str.max(120),
@@ -40,6 +49,7 @@ const schemas = {
     name: str,
     email: z.string().trim().email().toLowerCase(),
     role: roles,
+    patient: id.optional(),
     partner: id.optional(),
     pass: z.string().min(12).max(128),
   }),
@@ -48,7 +58,12 @@ const schemas = {
   patient: z.object(lead),
   transfer: z.object({ id, partner: id, note: memo }),
   assign: z.object({ id, owners: z.array(id).min(1).max(10) }),
-  follow: z.object({ id, note: memo, visible: z.boolean() }),
+  follow: z.object({
+    id,
+    note: memo,
+    visible: z.boolean(),
+    next: z.string().date().optional(),
+  }),
   plan: z.object({
     patient: id,
     title: str,
@@ -68,14 +83,16 @@ const schemas = {
     date: z.string().date(),
     verified: z.literal(true),
     file: id.optional(),
+    proofs: z.array(id).max(3).optional(),
   }),
   task: z.object({
     id,
+    external: z.string().max(1000).optional(),
     index: z.number().int().min(0).max(3),
     owner: id,
     date: z.string().date(),
     note: memo,
-    status: z.enum(['待处理', '进行中', '已完成', '无需办理']),
+    status: z.enum(['待处理', '进行中', '待补资料', '已完成', '无需办理']),
   }),
   cancel: z.object({ id, note: memo }),
   close: z.object({ id, note: memo }),
@@ -117,7 +134,7 @@ export function contactKey(contact: string) {
   )
   return digits.replace(/^\+/, '')
 }
-export function action(u: Row, op: string, input: any) {
+export function action(u: Row, op: string, input: any, reviewed = false) {
   assert(Object.hasOwn(schemas, op), '未知操作')
   const d: any = schemas[op as keyof typeof schemas].parse(input)
   const admin = u.role === 'admin',
@@ -146,6 +163,7 @@ export function action(u: Row, op: string, input: any) {
       const { pass, ...v } = d
       if (v.role === 'partner') partnerOK(v.partner || '')
       else delete v.partner
+      v.patient = bindAccount(v.role, v.patient)
       r = save('user', { ...v, active: true, secret: password(pass) })
       break
     }
@@ -239,6 +257,7 @@ export function action(u: Row, op: string, input: any) {
         at: new Date().toISOString(),
         by: u.name,
         note,
+        next: d.next,
         visible: op === 'follow' && d.visible,
       })
       r = save('patient', p)
@@ -250,7 +269,9 @@ export function action(u: Row, op: string, input: any) {
       assert(d.total >= d.deposit, '定金不能超过总价')
       r = save('order', {
         ...d,
-        number: 'HY' + Date.now(),
+        number: 'HY' + randomUUID().slice(0, 8).toUpperCase(),
+        version: 1,
+        stage: 0,
         status: '待确认',
         payments: [],
         tasks: tasks.map((title) => ({ title, status: '待处理' })),
@@ -265,15 +286,22 @@ export function action(u: Row, op: string, input: any) {
       const o = get('order', d.id),
         p = get('patient', o.patient),
         b = balance(o)
+      assert(
+        !o.pending || reviewed || op === 'task',
+        '请先处理患者的取消或退款申请',
+      )
       const lateRefund =
         o.status === '已结案' && op === 'payment' && d.type === '退款'
       assert(
-        lateRefund || !['已取消', '已结案'].includes(o.status),
+        (op === 'payment' && o.status === '已结案' && d.type === '开票') ||
+          lateRefund ||
+          !['已取消', '已结案'].includes(o.status),
         '订单已结束',
       )
       if (op === 'confirm') {
         assert(manages(u, o) && o.status === '待确认')
         o.confirmation = d.note
+        o.confirmedVersion = o.version || 1
         o.status = '待定金'
       }
       if (op === 'payment') {
@@ -288,9 +316,19 @@ export function action(u: Row, op: string, input: any) {
             '请足额登记定金',
           )
           o.status = '服务中'
-        } else assert(o.status === '服务中' || lateRefund)
+          o.depositState = '已到账'
+          o.effectiveAt = new Date().toISOString()
+        } else
+          assert(
+            o.status === '服务中' ||
+              (o.status === '已结案' && d.type === '开票') ||
+              lateRefund,
+          )
         if (d.type === '尾款')
-          assert(d.file && d.amount <= b.due, '尾款需要凭证且不能超收')
+          assert(
+            o.stage >= 3 && d.file && d.amount <= b.due,
+            '请先确认患者抵达、上传尾款凭证并核对未收金额',
+          )
         if (d.type === '退款') assert(d.amount <= b.net, '退款超过净收款')
         if (d.type === '开票')
           assert(d.amount <= b.net - b.invoiced, '开票金额超过可开金额')
@@ -347,6 +385,7 @@ export function action(u: Row, op: string, input: any) {
           title: task.title,
           owner: a.id,
           by: a.name,
+          external: d.external,
           status: d.status,
           note: d.note,
           date: d.date,
@@ -360,20 +399,26 @@ export function action(u: Row, op: string, input: any) {
       if (op === 'close') {
         assert(finance && o.status === '服务中')
         assert(
-          !b.due &&
+          o.stage === 5 &&
+            o.discharge &&
+            o.payments.every((a: Row) => a.type !== '尾款' || a.file) &&
+            !b.due &&
             b.net > 0 &&
             o.tasks.every((t: Row) =>
               ['已完成', '无需办理'].includes(t.status),
             ),
-          '请收齐尾款、完成服务并核对退款',
+          '请发布出院交接说明，核实已回国、尾款及凭证齐全、服务完成',
         )
         o.status = '已结案'
+        o.stage = 6
         o.handover = d.note
         o.closed = new Date().toISOString()
         if (p.partner) {
           const c = get('partner', p.partner)
           save('commission', {
             order: o.id,
+            version: o.confirmedVersion || 1,
+            contractTotal: o.total,
             number: o.number,
             partner: c.id,
             channel: c.name,
@@ -413,7 +458,8 @@ export function action(u: Row, op: string, input: any) {
   })
   return { id: r.id }
 }
-export function snapshot(u: Row) {
+export function snapshot(u: Row): any {
+  if (u.role === 'patient') return patientState(u)
   const admin = u.role === 'admin',
     partner = u.role === 'partner',
     guide = u.role === 'guide',
@@ -434,6 +480,7 @@ export function snapshot(u: Row) {
       patients.some((p) => p.id === o.patient) && (!guide || mine.includes(o)),
   )
   return {
+    ...careState(u, patients),
     me: publicUser(u),
     users: admin
       ? users.map(publicUser)
@@ -486,6 +533,7 @@ export function snapshot(u: Row) {
           id,
           patient,
           number,
+          stage: o.stage,
           status,
           tasks: o.tasks
             .map((t: Row, index: number) => ({ ...t, index }))
@@ -495,13 +543,16 @@ export function snapshot(u: Row) {
         return {
           id,
           patient,
+          stage: o.stage,
+          events: o.events,
           title,
           city,
           period,
           number,
           status,
           created,
-          tasks: o.tasks.map(({ title, status, date, by }: Row) => ({
+          tasks: o.tasks.map(({ title, status, date, by, external }: Row) => ({
+            external,
             title,
             status,
             date,
@@ -512,6 +563,8 @@ export function snapshot(u: Row) {
         return {
           id,
           patient,
+          stage: o.stage,
+          events: o.events,
           title,
           city,
           period,
@@ -520,7 +573,15 @@ export function snapshot(u: Row) {
           number,
           status,
           created,
+          versions: o.versions,
+          version: o.version,
+          effectiveAt: o.effectiveAt,
           terms: o.terms,
+          refund: o.refund,
+          items: o.items,
+          discharge: o.discharge,
+          depositState: o.depositState,
+          pending: o.pending,
           tasks: o.tasks,
           balance: balance(o),
         }

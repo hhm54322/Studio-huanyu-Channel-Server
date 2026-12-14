@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import { writeFileSync, mkdirSync } from 'node:fs'
 if (process.env.NODE_ENV === 'production') throw Error('Local demo only')
+process.env.PROTOTYPE_ESTIMATES = 'true'
 process.env.DB_PATH = ':memory:'
 const { action } = await import('./domain.js')
 const { app } = await import('./app.js')
@@ -75,6 +76,7 @@ for (let i = 0; i < 24; i++) {
       'application/pdf',
       Buffer.from('%PDF-1.4\n%%EOF'),
     )
+    save('order', { ...get('order', id), stage: 3 })
     act('payment', {
       ...pay,
       ref: 'T' + i,
@@ -82,17 +84,42 @@ for (let i = 0; i < 24; i++) {
       amount: 150000 + i * 5000,
       file,
     })
+    save('order', { ...get('order', id), stage: 5, discharge: '已交接' })
     act('close', { id, note: '模拟交接' })
   }
 }
+const patient = (await import('./db.js'))
+  .all('patient')
+  .find((p) => p.partner === teams[0])!
+accounts.push({
+  email: 'patient@example.com',
+  id: act('user', {
+    name: patient.name,
+    role: 'patient',
+    email: 'patient@example.com',
+    patient: patient.id,
+    pass,
+  }),
+})
+save('patient', {
+  ...patient,
+  email: 'patient@example.com',
+  gender: '女',
+  insurance: '自费',
+  complaint: '希望预约牙科种植咨询',
+})
+for (const content of (await import('./samples.js')).demoContent)
+  save('content', content)
 mkdirSync('data', { recursive: true, mode: 0o700 })
-app.listen(4791, '127.0.0.1', () => {
+app.listen(Number(process.env.PORT || 4791), '127.0.0.1', () => {
   writeFileSync(
-    'data/demo.txt',
+    'data/demo' + (process.env.PORT || '') + '.txt',
     accounts.map((a) => a.email).join('\n') + '\n' + pass + '\n',
     { mode: 0o600 },
   )
   console.log(
-    'Local demo only. Accounts and temporary password in data/demo.txt',
+    'Local demo only. Temporary credentials: data/demo' +
+      (process.env.PORT || '') +
+      '.txt',
   )
 })
